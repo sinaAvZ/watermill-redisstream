@@ -381,6 +381,7 @@ func (s *Subscriber) claim(ctx context.Context, stream string, readChannel chan<
 		xm     []redis.XMessage
 		tick   = time.NewTicker(s.config.ClaimInterval)
 		initCh = make(chan byte, 1)
+		cursor = "0"
 	)
 	defer func() {
 		tick.Stop()
@@ -406,7 +407,7 @@ OUTER_LOOP:
 			Stream: stream,
 			Group:  s.config.ConsumerGroup,
 			Idle:   s.config.MaxIdleTime,
-			Start:  "0",
+			Start:  cursor,
 			End:    "+",
 			Count:  s.config.ClaimBatchSize,
 		}).Result()
@@ -418,6 +419,13 @@ OUTER_LOOP:
 			)
 			continue
 		}
+		// Advance past every examined entry, including entries that were not claimed.
+		// Otherwise a full batch of refused messages would be returned forever.
+		// Exclusive ranges require Redis 6.2, as does the Idle filter used above.
+		if len(xps) > 0 {
+			cursor = "(" + xps[len(xps)-1].ID
+		}
+
 		for _, xp = range xps {
 			shouldClaim := xp.Idle >= s.config.MaxIdleTime
 			if shouldClaim && s.config.ShouldClaimPendingMessage != nil {
@@ -459,6 +467,9 @@ OUTER_LOOP:
 			}
 		}
 		if len(xps) == 0 || int64(len(xps)) < s.config.ClaimBatchSize { // done
+			// Start the next scan from the beginning so earlier entries can be
+			// reconsidered if they become eligible later.
+			cursor = "0"
 			if !keep {
 				return
 			}
